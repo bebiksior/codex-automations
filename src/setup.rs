@@ -195,9 +195,11 @@ fn skill_is_current(path: &Path) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
+    refuse_symlink(path)?;
     if !path.is_dir() {
         bail!("skill path {} is not a directory", path.display());
     }
+    refuse_symlink(&path.join("agents"))?;
     let skill = fs::read(path.join("SKILL.md"));
     let metadata = fs::read(path.join("agents/openai.yaml"));
     Ok(skill.is_ok_and(|value| value == SKILL_MD.as_bytes())
@@ -205,20 +207,24 @@ fn skill_is_current(path: &Path) -> Result<bool> {
 }
 
 fn install_skill(path: &Path) -> Result<()> {
-    if path
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        bail!(
-            "refusing to replace symlinked skill directory {}",
-            path.display()
-        );
-    }
+    refuse_symlink(path)?;
+    refuse_symlink(&path.join("agents"))?;
     fs::create_dir_all(path.join("agents"))
         .with_context(|| format!("cannot create skill directory {}", path.display()))?;
     write_atomic(&path.join("SKILL.md"), SKILL_MD.as_bytes())?;
     write_atomic(&path.join("agents/openai.yaml"), OPENAI_YAML.as_bytes())?;
     Ok(())
+}
+
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("refusing to use symlinked path {}", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
@@ -251,6 +257,7 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn bundled_skill_has_required_metadata_and_no_placeholders() {
@@ -258,5 +265,20 @@ mod tests {
         assert!(SKILL_MD.contains("codex-automations list --json"));
         assert!(!SKILL_MD.contains("TODO"));
         assert!(OPENAI_YAML.contains("$codex-automations"));
+    }
+
+    #[test]
+    fn install_skill_refuses_a_symlinked_agents_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let skill = temporary.path().join("skill");
+        let target = temporary.path().join("target");
+        fs::create_dir_all(&skill).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, skill.join("agents")).unwrap();
+
+        let error = install_skill(&skill).unwrap_err();
+
+        assert!(error.to_string().contains("refusing to use symlinked path"));
+        assert!(!target.join("openai.yaml").exists());
     }
 }

@@ -1,5 +1,6 @@
 use std::env;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -44,19 +45,25 @@ pub fn install_scheduler(store: &Store) -> Result<()> {
 }
 
 pub fn remove_scheduler(store: &Store) -> Result<()> {
-    if !disabled() {
-        let _ = systemctl(["disable", "--now", TIMER_NAME]);
-    }
+    let systemd_enabled = !disabled();
+    let stop_result = if systemd_enabled {
+        systemctl(["disable", "--now", TIMER_NAME])
+    } else {
+        Ok(())
+    };
     for name in [SERVICE_NAME, TIMER_NAME] {
         let path = store.unit_dir.join(name);
         if path.exists() {
             fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
         }
     }
-    if !disabled() {
-        systemctl(["daemon-reload"])?;
-    }
-    Ok(())
+    let reload_result = if systemd_enabled {
+        systemctl(["daemon-reload"])
+    } else {
+        Ok(())
+    };
+    stop_result?;
+    reload_result
 }
 
 pub fn dispatch(store: &Store, task_id: Uuid, scheduled_for: DateTime<Utc>) -> Result<()> {
@@ -161,7 +168,7 @@ fn quote_bytes(value: &[u8]) -> String {
             b'\\' => result.push_str("\\\\"),
             b'"' => result.push_str("\\\""),
             0x20..=0x7e => result.push(char::from(*byte)),
-            _ => result.push_str(&format!("\\x{byte:02x}")),
+            _ => write!(result, "\\x{byte:02x}").expect("writing to a String cannot fail"),
         }
     }
     result.push('"');

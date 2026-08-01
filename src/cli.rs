@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
@@ -205,7 +205,7 @@ struct SetupArgs {
     /// Replace managed skill files when an existing copy differs.
     #[arg(long, conflicts_with = "no_skill")]
     force_skill: bool,
-    /// Override CODEX_HOME for skill installation.
+    /// Override `CODEX_HOME` for skill installation.
     #[arg(long, value_name = "PATH")]
     codex_home: Option<PathBuf>,
 }
@@ -802,9 +802,4 @@ fn capitalize(value: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().collect::<String>() + chars.as_str()
     })
-}
-
-#[allow(dead_code)]
-fn parse_stored_dtstart(value: &str) -> Result<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").context("invalid stored DTSTART")
 }

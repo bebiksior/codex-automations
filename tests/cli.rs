@@ -26,9 +26,12 @@ impl Fixture {
         fs::create_dir(&project).unwrap();
         fs::write(
             &codex,
-            r##"#!/bin/sh
+            r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" > "$FAKE_CODEX_CAPTURE.args"
+if [ -n "${FAKE_CODEX_STDIN_DELAY:-}" ]; then
+  sleep "$FAKE_CODEX_STDIN_DELAY"
+fi
 cat > "$FAKE_CODEX_CAPTURE.prompt"
 if [ -n "${FAKE_CODEX_SLEEP:-}" ]; then
   sleep "$FAKE_CODEX_SLEEP"
@@ -37,7 +40,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fake"}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"fake-item","type":"agent_message","text":"fake final response"}}'
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 printf '%s\n' 'fake progress' >&2
-"##,
+"#,
         )
         .unwrap();
         fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
@@ -278,6 +281,48 @@ fn timeout_terminates_fake_codex_and_returns_nonzero() {
         .args(["--json", "run", id])
         .output()
         .unwrap();
+    assert!(!output.status.success());
+    let run: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["status"], "timed_out");
+}
+
+#[test]
+fn timeout_includes_prompt_delivery() {
+    let fixture = Fixture::new();
+    let prompt = fixture.temp.path().join("large-prompt.txt");
+    fs::write(&prompt, "x".repeat(256 * 1024)).unwrap();
+    let task: Value = serde_json::from_slice(
+        &fixture
+            .run(&[
+                "--json",
+                "add",
+                "--name",
+                "blocked stdin",
+                "--prompt-file",
+                prompt.to_str().unwrap(),
+                "--rrule",
+                "FREQ=DAILY",
+                "--timezone",
+                "UTC",
+                "--project",
+                fixture.project.to_str().unwrap(),
+                "--codex",
+                fixture.codex.to_str().unwrap(),
+                "--timeout",
+                "1",
+            ])
+            .stdout,
+    )
+    .unwrap();
+    let id = task["id"].as_str().unwrap();
+
+    let output = fixture
+        .command()
+        .env("FAKE_CODEX_STDIN_DELAY", "30")
+        .args(["--json", "run", id])
+        .output()
+        .unwrap();
+
     assert!(!output.status.success());
     let run: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(run["status"], "timed_out");
