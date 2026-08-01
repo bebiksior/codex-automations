@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -19,6 +19,29 @@ use crate::systemd;
 
 const POLL_INTERVAL: StdDuration = StdDuration::from_millis(200);
 const TERMINATION_GRACE: StdDuration = StdDuration::from_secs(5);
+
+struct ChildGuard {
+    child: Child,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            kill_process_group(&mut self.child);
+            let _ = self.child.wait();
+        }
+    }
+}
 
 pub fn tick(store: &Store) -> Result<()> {
     let now = Utc::now();
@@ -141,20 +164,36 @@ fn execute_inner(store: &Store, task: &Task, run_dir: &Path, record: &mut RunRec
         .stderr(Stdio::from(stderr))
         .process_group(0);
 
-    let mut child = command
+    let child = command
         .spawn()
         .with_context(|| format!("cannot start Codex at {}", task.codex_path.display()))?;
+    let mut child = ChildGuard::new(child);
     let mut stdin = child
+        .child_mut()
         .stdin
         .take()
         .context("Codex stdin was not available")?;
-    stdin
-        .write_all(task.prompt.as_bytes())
-        .context("cannot send the prompt to Codex")?;
-    stdin.write_all(b"\n")?;
-    drop(stdin);
+    let prompt = task.prompt.clone();
+    let prompt_writer = thread::Builder::new()
+        .name("codex-prompt-writer".to_owned())
+        .spawn(move || -> io::Result<()> {
+            stdin.write_all(prompt.as_bytes())?;
+            stdin.write_all(b"\n")
+        })
+        .context("cannot start the Codex prompt writer")?;
 
-    let (status, timed_out) = wait_with_timeout(&mut child, task.timeout_seconds)?;
+    let wait_result = wait_with_timeout(child.child_mut(), task.timeout_seconds);
+    if wait_result.is_err() {
+        kill_process_group(child.child_mut());
+        let _ = child.child_mut().wait();
+    }
+    let prompt_result = prompt_writer
+        .join()
+        .map_err(|_| anyhow!("Codex prompt writer panicked"))?;
+    let (status, timed_out) = wait_result?;
+    if !timed_out {
+        prompt_result.context("cannot send the prompt to Codex")?;
+    }
     record.finished_at = Some(Utc::now());
     record.exit_code = status.code();
     record.final_message = final_agent_message(&events_path)?;
@@ -205,7 +244,9 @@ fn codex_command(task: &Task, working_directory: &Path) -> Command {
 }
 
 fn wait_with_timeout(child: &mut Child, seconds: u64) -> Result<(ExitStatus, bool)> {
-    let deadline = Instant::now() + StdDuration::from_secs(seconds);
+    let deadline = Instant::now()
+        .checked_add(StdDuration::from_secs(seconds))
+        .context("run timeout is outside the supported range")?;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok((status, false));
@@ -409,5 +450,28 @@ mod tests {
                 .iter()
                 .any(|value| value.contains("secret prompt"))
         );
+    }
+
+    #[test]
+    fn child_guard_terminates_an_unreaped_process() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = command.spawn().unwrap();
+        let process_id = child.id().to_string();
+
+        drop(ChildGuard::new(child));
+
+        let status = Command::new("/bin/kill")
+            .args(["-0", &process_id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
     }
 }

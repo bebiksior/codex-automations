@@ -82,14 +82,9 @@ impl Store {
     }
 
     pub fn load_task(&self, id: Uuid) -> Result<Task> {
-        let task: Task =
-            read_json(&self.task_path(id)).with_context(|| format!("cannot load task {id}"))?;
-        if task.schema_version != TASK_SCHEMA_VERSION {
-            bail!(
-                "task {id} uses unsupported schema version {}",
-                task.schema_version
-            );
-        }
+        let path = self.task_path(id);
+        let task: Task = read_json(&path).with_context(|| format!("cannot load task {id}"))?;
+        validate_task_record(&task, id, &path)?;
         Ok(task)
     }
 
@@ -118,11 +113,10 @@ impl Store {
             if path.extension() != Some(OsStr::new("json")) {
                 continue;
             }
+            let id = parse_uuid_component(path.file_stem(), "task file", &path)?;
             let task: Task = read_json(&path)
                 .with_context(|| format!("cannot read task file {}", path.display()))?;
-            if task.schema_version != TASK_SCHEMA_VERSION {
-                bail!("unsupported task schema in {}", path.display());
-            }
+            validate_task_record(&task, id, &path)?;
             tasks.push(task);
         }
         tasks.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
@@ -170,10 +164,9 @@ impl Store {
     }
 
     pub fn load_run(&self, task_id: Uuid, run_id: Uuid) -> Result<RunRecord> {
-        let record: RunRecord = read_json(&self.run_dir(task_id, run_id).join("run.json"))?;
-        if record.schema_version != RUN_SCHEMA_VERSION {
-            bail!("run {run_id} uses an unsupported schema version");
-        }
+        let path = self.run_dir(task_id, run_id).join("run.json");
+        let record: RunRecord = read_json(&path)?;
+        validate_run_record(&record, task_id, run_id, &path)?;
         Ok(record)
     }
 
@@ -187,18 +180,71 @@ impl Store {
             .with_context(|| format!("cannot list history for task {task_id}"))?
         {
             let entry = entry?;
+            let run_id =
+                parse_uuid_component(Some(&entry.file_name()), "run directory", &entry.path())?;
             let path = entry.path().join("run.json");
             if !path.is_file() {
                 continue;
             }
             let record: RunRecord = read_json(&path)
                 .with_context(|| format!("cannot read run record {}", path.display()))?;
+            validate_run_record(&record, task_id, run_id, &path)?;
             records.push(record);
         }
         records.sort_by_key(|record| std::cmp::Reverse(record.started_at));
         records.truncate(limit);
         Ok(records)
     }
+}
+
+fn parse_uuid_component(value: Option<&OsStr>, kind: &str, path: &Path) -> Result<Uuid> {
+    let value = value
+        .and_then(OsStr::to_str)
+        .with_context(|| format!("{kind} {} is not valid UTF-8", path.display()))?;
+    Uuid::parse_str(value)
+        .with_context(|| format!("{kind} {} is not named with a UUID", path.display()))
+}
+
+fn validate_task_record(task: &Task, expected_id: Uuid, path: &Path) -> Result<()> {
+    if task.schema_version != TASK_SCHEMA_VERSION {
+        bail!(
+            "task {} uses unsupported schema version {}",
+            path.display(),
+            task.schema_version
+        );
+    }
+    if task.id != expected_id {
+        bail!(
+            "task {} contains ID {}, expected {expected_id}",
+            path.display(),
+            task.id
+        );
+    }
+    Ok(())
+}
+
+fn validate_run_record(
+    record: &RunRecord,
+    expected_task_id: Uuid,
+    expected_run_id: Uuid,
+    path: &Path,
+) -> Result<()> {
+    if record.schema_version != RUN_SCHEMA_VERSION {
+        bail!(
+            "run {} uses unsupported schema version {}",
+            path.display(),
+            record.schema_version
+        );
+    }
+    if record.task_id != expected_task_id || record.run_id != expected_run_id {
+        bail!(
+            "run {} contains task/run IDs {}/{}, expected {expected_task_id}/{expected_run_id}",
+            path.display(),
+            record.task_id,
+            record.run_id
+        );
+    }
+    Ok(())
 }
 
 fn absolute(path: PathBuf) -> Result<PathBuf> {
@@ -285,4 +331,30 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let mut contents = Vec::with_capacity(capacity);
     file.read_to_end(&mut contents)?;
     serde_json::from_slice(&contents).with_context(|| format!("invalid JSON in {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RunSource;
+
+    #[test]
+    fn history_rejects_a_record_stored_under_the_wrong_task() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::under(
+            temporary.path().join("state"),
+            temporary.path().join("units"),
+        );
+        let expected_task_id = Uuid::now_v7();
+        let mut record = RunRecord::new(expected_task_id, RunSource::Manual, None);
+        let path = store
+            .run_dir(expected_task_id, record.run_id)
+            .join("run.json");
+        record.task_id = Uuid::now_v7();
+        write_json_atomic(&path, &record).unwrap();
+
+        let error = store.history(expected_task_id, 20).unwrap_err();
+
+        assert!(error.to_string().contains("contains task/run IDs"));
+    }
 }
