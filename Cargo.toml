@@ -1,0 +1,32 @@
+[package]
+name = "codex-automations"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Local Codex scheduled-task management for systemd-based Linux hosts"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+fs2 = "0.4"
+iana-time-zone = "0.1"
+rrule = "0.14"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.18", features = ["serde", "v7"] }
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

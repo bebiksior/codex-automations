@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Automations"
+  short_description: "Manage local scheduled Codex tasks"
+  default_prompt: "Use $codex-automations to create and manage a scheduled Codex task on this machine."
